@@ -359,6 +359,96 @@ FL_TEST_CASE("RP PIO TX selects four and eight lane batches only for full runs")
     }
 }
 
+FL_TEST_CASE("RP PIO TX hold mode packs the frame and starts it only on startHeld()") {
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> bytes;
+    bytes.push_back(0x00);
+    bytes.push_back(0xFF);
+    bytes.push_back(0xAA);
+    bytes.push_back(0x55);
+    auto channel = makeChannel(2, bytes);
+    engine.enqueue(channel);
+    engine.show();
+    // Configured and packed, but nothing on the wire yet; the channel data
+    // is no longer needed, so the next frame may be encoded at once.
+    FL_CHECK_EQ(peripheral.configureCalls, 1);
+    FL_CHECK_EQ(peripheral.startCalls, 0);
+    FL_CHECK(engine.hasHeld());
+    FL_CHECK_FALSE(channel->isInUse());
+    FL_CHECK_FALSE(engine.isActive());
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::READY);
+
+    FL_REQUIRE(engine.startHeld());
+    FL_CHECK_FALSE(engine.hasHeld());
+    FL_CHECK_EQ(peripheral.startCalls, 1);
+    // The same words as a frame started at once.
+    FL_CHECK_EQ(peripheral.transferCount, static_cast<size_t>(4));
+    FL_REQUIRE_EQ(peripheral.capturedWords.size(), static_cast<size_t>(1));
+    FL_CHECK_EQ(peripheral.capturedWords[0], 0x55AAFF00u);
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::DRAINING);
+    peripheral.dmaBusy = false;
+    peripheral.terminal = true;
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::DRAINING);  // the latch gap
+    peripheral.timeUs += 1000;
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::READY);
+    FL_CHECK_EQ(peripheral.deinitializeCalls, 1);
+    FL_CHECK_FALSE(engine.startHeld());  // nothing held any more
+}
+
+FL_TEST_CASE("RP PIO TX hold mode: a new frame replaces a held one") {
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> first;
+    first.push_back(0x11);
+    fl::vector_psram<u8> second;
+    second.push_back(0x22);
+    engine.enqueue(makeChannel(2, first));
+    engine.show();
+    engine.enqueue(makeChannel(2, second));
+    engine.show();
+    // The first frame was dropped (its peripheral released), never sent.
+    FL_CHECK_EQ(peripheral.deinitializeCalls, 1);
+    FL_CHECK_EQ(peripheral.startCalls, 0);
+    FL_REQUIRE(engine.startHeld());
+    FL_REQUIRE_EQ(peripheral.capturedWords.size(), static_cast<size_t>(1));
+    FL_CHECK_EQ(peripheral.capturedWords[0] & 0xFFu, 0x22u);
+}
+
+FL_TEST_CASE("RP PIO TX hold mode starts at once what it can't hold") {
+    // One TX peripheral and no factory: two separate strips can't both be
+    // held, so the frame starts as without hold mode.
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> bytes;
+    bytes.push_back(0x42);
+    auto first = makeChannel(5, bytes);
+    auto second = makeChannel(7, bytes);  // non-consecutive: two batches
+    engine.enqueue(first);
+    engine.enqueue(second);
+    engine.show();
+    FL_CHECK_FALSE(engine.hasHeld());
+    FL_CHECK_EQ(peripheral.startCalls, 1);
+    FL_CHECK(first->isInUse());
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::BUSY);  // second still queued
+}
+
+FL_TEST_CASE("RP PIO TX hold mode off: show() starts at once, startHeld() does nothing") {
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    fl::vector_psram<u8> bytes;
+    bytes.push_back(0x42);
+    engine.enqueue(makeChannel(2, bytes));
+    engine.show();
+    FL_CHECK_EQ(peripheral.startCalls, 1);
+    FL_CHECK_FALSE(engine.hasHeld());
+    FL_CHECK_FALSE(engine.startHeld());
+    FL_CHECK_EQ(peripheral.startCalls, 1);
+}
+
 FL_TEST_CASE("RP PIO TX packs multi-lane planes MSB-plane first, lane 0 in the plane LSB") {
     for (u8 lanes = 4; lanes <= 8; lanes = static_cast<u8>(lanes * 2)) {
         RpPioTxPeripheralMock& peripheral = resetTxMock();

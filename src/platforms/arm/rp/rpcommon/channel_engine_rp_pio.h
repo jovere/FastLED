@@ -45,6 +45,25 @@ class ChannelEngineRpPio final : public IChannelDriver {
     DriverState poll() FL_NO_EXCEPT override;
 
     bool isActive() const FL_NO_EXCEPT { return mActive; }
+
+    /// Hold mode (off by default) splits sending a frame in two, so it can
+    /// start at an exact time: show() configures the state machines and packs
+    /// the frame into DMA words, then holds it; startHeld() then only starts
+    /// the DMA. Packing (milliseconds for hundreds of LEDs, varying with flash
+    /// cache misses) moves out of the timing-critical moment.
+    ///
+    /// A held frame no longer needs its channel data, so poll() reports READY
+    /// and the next frame can be encoded meanwhile. A show() while a frame is
+    /// held drops the held one (newest wins). A frame that can't be held whole
+    /// (SPI, or more batches than TX peripherals) starts at once, as without
+    /// hold mode.
+    void setHoldStart(bool hold) FL_NO_EXCEPT { mHoldStart = hold; }
+    bool holdStart() const FL_NO_EXCEPT { return mHoldStart; }
+    /// Whether a frame is held, waiting for startHeld().
+    bool hasHeld() const FL_NO_EXCEPT { return mHeldFrame; }
+    /// Starts the held frame's DMA. Returns false if none was held, or if a
+    /// start failed (that batch is dropped).
+    bool startHeld() FL_NO_EXCEPT;
     const fl::string& lastError() const FL_NO_EXCEPT { return mLastError; }
     bool lastStartAttempted() const FL_NO_EXCEPT { return mLastStartAttempted; }
     bool lastStartSucceeded() const FL_NO_EXCEPT { return mLastStartSucceeded; }
@@ -69,16 +88,32 @@ class ChannelEngineRpPio final : public IChannelDriver {
     struct TxSlot {
         fl::shared_ptr<IRpPioTxPeripheral> peripheral;
         fl::vector<u32> words;
+        /// DMA transfers in `words` (packed transfers can be narrower than
+        /// a word).
+        size_t transfers = 0;
         size_t job = 0;
         u32 latchStartUs = 0;
+        /// The reset gap after this batch, kept with the slot because a held
+        /// frame's channels are released before it is sent.
         u32 latchDurationUs = 0;
         bool active = false;
         bool latchPending = false;
+        /// Packed and configured, waiting for startHeld().
+        bool held = false;
     };
 
     void buildJobs() FL_NO_EXCEPT;
     bool dispatch() FL_NO_EXCEPT;
     bool startClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT;
+    /// Configures `slot` for the job and packs its words, without starting.
+    bool prepareClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT;
+    /// Starts a prepared slot's DMA.
+    bool startPrepared(TxSlot& slot) FL_NO_EXCEPT;
+    /// Prepares every job of the in-flight frame and holds it. Returns false
+    /// (holding nothing) if the frame can't be held whole.
+    bool holdFrame() FL_NO_EXCEPT;
+    /// Releases a held frame's slots without sending it.
+    void dropHeld() FL_NO_EXCEPT;
     bool startSpi(size_t job_index) FL_NO_EXCEPT;
     TxSlot* idleTxSlot() FL_NO_EXCEPT;
     bool anyActive() const FL_NO_EXCEPT;
@@ -95,6 +130,8 @@ class ChannelEngineRpPio final : public IChannelDriver {
     fl::vector<u32> mSpiWords;
     size_t mNextJob;
     bool mSpiActive;
+    bool mHoldStart = false;
+    bool mHeldFrame = false;
     bool mTxExhausted;
     bool mActive;
     bool mFailed;

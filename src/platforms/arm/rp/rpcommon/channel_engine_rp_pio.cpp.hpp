@@ -75,6 +75,10 @@ void ChannelEngineRpPio::show() FL_NO_EXCEPT {
     if (mActive || mPendingChannels.empty()) {
         return;
     }
+    // Newest wins: a frame still held is dropped, never sent.
+    if (mHeldFrame) {
+        dropHeld();
+    }
     mInFlightChannels = fl::move(mPendingChannels);
     mPendingChannels.clear();
     mFailed = false;
@@ -87,6 +91,9 @@ void ChannelEngineRpPio::show() FL_NO_EXCEPT {
         if (channel) channel->setInUse(true);
     }
     buildJobs();
+    if (mHoldStart && holdFrame()) {
+        return;
+    }
     mActive = true;
     if (!dispatch()) {
         mFailed = true;
@@ -138,7 +145,7 @@ bool ChannelEngineRpPio::anyActive() const FL_NO_EXCEPT {
 
 ChannelEngineRpPio::TxSlot* ChannelEngineRpPio::idleTxSlot() FL_NO_EXCEPT {
     for (TxSlot& slot : mTxSlots) {
-        if (!slot.active) return &slot;
+        if (!slot.active && !slot.held) return &slot;
     }
     if (!mTxFactory || mTxSlots.size() >= kMaxTxSlots) return nullptr;
     fl::shared_ptr<IRpPioTxPeripheral> peripheral = mTxFactory();
@@ -206,8 +213,6 @@ IChannelDriver::DriverState ChannelEngineRpPio::poll() FL_NO_EXCEPT {
         if (peripheral.isDmaBusy()) continue;
         if (!peripheral.isTerminalComplete()) continue;
         if (!slot.latchPending) {
-            slot.latchDurationUs =
-                mInFlightChannels[mJobs[slot.job].first]->getTiming().reset_us;
             slot.latchStartUs = peripheral.nowMicros();
             slot.latchPending = true;
         }
@@ -263,6 +268,10 @@ bool ChannelEngineRpPio::startSpi(size_t job_index) FL_NO_EXCEPT {
 }
 
 bool ChannelEngineRpPio::startClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT {
+    return prepareClockless(slot, job_index) && startPrepared(slot);
+}
+
+bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT {
     const Job& job = mJobs[job_index];
     const ChannelDataPtr& channel = mInFlightChannels[job.first];
     if (!canHandle(channel)) return false;
@@ -366,18 +375,73 @@ bool ChannelEngineRpPio::startClockless(TxSlot& slot, size_t job_index) FL_NO_EX
         }
         transfers = words.size();
     }
+    slot.transfers = transfers;
+    slot.job = job_index;
+    slot.latchDurationUs = channel->getTiming().reset_us;
+    return true;
+}
+
+bool ChannelEngineRpPio::startPrepared(TxSlot& slot) FL_NO_EXCEPT {
     mLastStartAttempted = true;
-    mLastWordCount = transfers;
-    mLastStartSucceeded = slot.peripheral->startTxDma(words.data(), transfers);
+    mLastWordCount = slot.transfers;
+    mLastStartSucceeded = slot.peripheral->startTxDma(slot.words.data(), slot.transfers);
     if (!mLastStartSucceeded) {
         slot.peripheral->deinitialize();
-        words.clear();
+        slot.words.clear();
         return false;
     }
-    slot.job = job_index;
     slot.active = true;
     slot.latchPending = false;
     return true;
+}
+
+bool ChannelEngineRpPio::holdFrame() FL_NO_EXCEPT {
+    for (const Job& job : mJobs) {
+        if (job.spi) return false;
+    }
+    // Every batch needs a TX peripheral of its own, all held at once.
+    for (size_t job_index = 0; job_index < mJobs.size(); ++job_index) {
+        TxSlot* slot = idleTxSlot();
+        if (slot == nullptr || !prepareClockless(*slot, job_index)) {
+            dropHeld();
+            return false;
+        }
+        slot->held = true;
+    }
+    // The words hold the whole frame now: release the channels, so the next
+    // frame can be encoded while this one waits.
+    for (const ChannelDataPtr& channel : mInFlightChannels) {
+        if (channel) channel->setInUse(false);
+    }
+    mInFlightChannels.clear();
+    mJobs.clear();
+    mNextJob = 0;
+    mHeldFrame = true;
+    return true;
+}
+
+void ChannelEngineRpPio::dropHeld() FL_NO_EXCEPT {
+    for (TxSlot& slot : mTxSlots) {
+        if (!slot.held) continue;
+        slot.held = false;
+        slot.peripheral->deinitialize();
+        slot.words.clear();
+    }
+    mHeldFrame = false;
+}
+
+bool ChannelEngineRpPio::startHeld() FL_NO_EXCEPT {
+    if (!mHeldFrame) return false;
+    mHeldFrame = false;
+    bool started = true;
+    for (TxSlot& slot : mTxSlots) {
+        if (!slot.held) continue;
+        slot.held = false;
+        started = startPrepared(slot) && started;
+    }
+    // poll() then follows it like any frame; it has no jobs left to dispatch.
+    mActive = anyActive();
+    return started;
 }
 
 void ChannelEngineRpPio::releaseInFlight() FL_NO_EXCEPT {
@@ -394,7 +458,9 @@ void ChannelEngineRpPio::releaseInFlight() FL_NO_EXCEPT {
         slot.words.clear();
         slot.active = false;
         slot.latchPending = false;
+        slot.held = false;
     }
+    mHeldFrame = false;
 }
 
 IChannelDriver::DriverState ChannelEngineRpPio::fail(const char* message) FL_NO_EXCEPT {
