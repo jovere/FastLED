@@ -4,6 +4,8 @@
 
 #include "fl/log/log.h"
 #include "fl/math/transposition.h"
+#include "fl/stl/align.h"
+#include "fl/stl/cstring.h"
 #include "fl/stl/utility.h"
 
 namespace fl {
@@ -324,7 +326,7 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
             // One byte from each lane; lanes beyond `lanes` stay 0. Aligned
             // because transpose8x1 loads it as two 32-bit words, which fault
             // when unaligned on Cortex-M0+.
-            alignas(4) u8 column[8] = {};
+            FL_ALIGNAS(4) u8 column[8] = {};
             for (u8 lane = 0; lane < lanes; ++lane) {
                 column[lane] = lane_data[lane][byte_index];
             }
@@ -332,10 +334,13 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
             // 7..4 as its second, each with the higher plane in the higher
             // byte and lane 0 in each plane's bit 0: already the transfer
             // words, no byte reordering needed.
-            u32 planes[2];
-            fl::transpose8x1(column, reinterpret_cast<u8*>(planes));
-            const u32 high = planes[1];  // planes 7..4
-            const u32 low = planes[0];   // planes 3..0
+            FL_ALIGNAS(4) u8 planes[8];
+            fl::transpose8x1(column, planes);
+            // Aligned 4-byte copies: plain word loads, no type punning.
+            u32 low = 0;   // planes 3..0
+            u32 high = 0;  // planes 7..4
+            fl::memcpy(&low, planes, sizeof(low));
+            fl::memcpy(&high, planes + sizeof(low), sizeof(high));
             if (lanes == 8) {
                 words[byte_offset / 4u] = high;
                 words[byte_offset / 4u + 1u] = low;
