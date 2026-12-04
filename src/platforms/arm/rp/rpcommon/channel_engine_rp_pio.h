@@ -114,6 +114,11 @@ class ChannelEngineRpPio final : public IChannelDriver {
     bool holdFrame() FL_NO_EXCEPT;
     /// Releases a held frame's slots without sending it.
     void dropHeld() FL_NO_EXCEPT;
+    /// Polls until a frame started with startHeld() has gone out (or fails
+    /// it after kStartedFrameWaitLimitUs).
+    void finishStarted() FL_NO_EXCEPT;
+    /// Longer than any frame takes to go out (1000 LEDs on a lane: ~30 ms).
+    static constexpr u32 kStartedFrameWaitLimitUs = 100000;
     bool startSpi(size_t job_index) FL_NO_EXCEPT;
     TxSlot* idleTxSlot() FL_NO_EXCEPT;
     bool anyActive() const FL_NO_EXCEPT;

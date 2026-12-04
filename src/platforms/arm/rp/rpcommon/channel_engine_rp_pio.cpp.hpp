@@ -74,6 +74,14 @@ void ChannelEngineRpPio::enqueue(ChannelDataPtr channelData) FL_NO_EXCEPT {
 }
 
 void ChannelEngineRpPio::show() FL_NO_EXCEPT {
+    // A frame started with startHeld() may still be going out: the channel
+    // manager saw this engine READY while that frame was held, so it didn't
+    // wait for it before encoding this one. Wait here as it would have;
+    // otherwise this frame stays queued, piles up with the next, and both go
+    // out together.
+    if (mHoldStart && mActive) {
+        finishStarted();
+    }
     if (mActive || mPendingChannels.empty()) {
         return;
     }
@@ -433,6 +441,19 @@ void ChannelEngineRpPio::dropHeld() FL_NO_EXCEPT {
         slot.words.clear();
     }
     mHeldFrame = false;
+}
+
+void ChannelEngineRpPio::finishStarted() FL_NO_EXCEPT {
+    if (mTxSlots.empty()) return;
+    const IRpPioTxPeripheral& clock = *mTxSlots.front().peripheral;
+    const u32 startUs = clock.nowMicros();
+    while (mActive) {
+        if (poll() == DriverState::ERROR) return;
+        if (static_cast<u32>(clock.nowMicros() - startUs) > kStartedFrameWaitLimitUs) {
+            fail("RP PIO: a started frame didn't finish sending");
+            return;
+        }
+    }
 }
 
 bool ChannelEngineRpPio::startHeld() FL_NO_EXCEPT {

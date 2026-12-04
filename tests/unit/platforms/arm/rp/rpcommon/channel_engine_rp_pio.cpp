@@ -436,6 +436,58 @@ FL_TEST_CASE("RP PIO TX hold mode starts at once what it can't hold") {
     FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::BUSY);  // second still queued
 }
 
+FL_TEST_CASE("RP PIO TX hold mode: show() while a started frame is still sending waits for it, then holds once") {
+    // The channel manager saw the engine READY while the frame was held and
+    // doesn't wait at the next frame's start; startHeld() made the engine busy
+    // behind its back. show() must not leave the new frame queued (it would
+    // pile up with the next one and go out twice).
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> first;
+    first.push_back(0x11);
+    fl::vector_psram<u8> second;
+    second.push_back(0x22);
+    engine.enqueue(makeChannel(2, first));
+    engine.show();
+    FL_REQUIRE(engine.startHeld());
+    FL_REQUIRE(engine.isActive());
+    // The first frame has finished sending; its reset gap passes while show()
+    // waits (the clock runs by itself, as on hardware).
+    peripheral.dmaBusy = false;
+    peripheral.terminal = true;
+    peripheral.autoAdvanceUs = 100;
+    auto next = makeChannel(2, second);
+    engine.enqueue(next);
+    engine.show();
+    FL_CHECK(engine.hasHeld());
+    FL_CHECK_FALSE(next->isInUse());
+    FL_CHECK_EQ(peripheral.startCalls, 1);
+    FL_REQUIRE(engine.startHeld());
+    FL_CHECK_EQ(peripheral.startCalls, 2);
+    // One batch, the new frame's, not both frames' channels together.
+    FL_CHECK_EQ(peripheral.transferCount, static_cast<size_t>(1));
+    FL_REQUIRE_EQ(peripheral.capturedWords.size(), static_cast<size_t>(1));
+    FL_CHECK_EQ(peripheral.capturedWords[0] & 0xFFu, 0x22u);
+}
+
+FL_TEST_CASE("RP PIO TX hold mode: a started frame that never finishes fails instead of hanging show()") {
+    RpPioTxPeripheralMock& peripheral = resetTxMock();
+    ChannelEngineRpPio engine(createTxMockPeripheral());
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> bytes;
+    bytes.push_back(0x11);
+    engine.enqueue(makeChannel(2, bytes));
+    engine.show();
+    FL_REQUIRE(engine.startHeld());
+    // The DMA never finishes; the mock's clock moves on only by itself.
+    peripheral.autoAdvanceUs = 1000;
+    engine.enqueue(makeChannel(2, bytes));
+    engine.show();
+    FL_CHECK_FALSE(engine.isActive());
+    FL_CHECK(peripheral.abortCalls > 0);
+}
+
 FL_TEST_CASE("RP PIO TX hold mode off: show() starts at once, startHeld() does nothing") {
     RpPioTxPeripheralMock& peripheral = resetTxMock();
     ChannelEngineRpPio engine(createTxMockPeripheral());
