@@ -40,8 +40,12 @@ class RpPioTxPeripheralMock final : public IRpPioTxPeripheral {
         return startOk;
     }
 
-    bool isDmaBusy() const FL_NO_EXCEPT override { return dmaBusy; }
-    bool isTerminalComplete() const FL_NO_EXCEPT override { return terminal; }
+    bool isDmaBusy() const FL_NO_EXCEPT override {
+        return dmaBusy && (busyUntilUs == 0 || timeUs < busyUntilUs);
+    }
+    bool isTerminalComplete() const FL_NO_EXCEPT override {
+        return terminal || (busyUntilUs != 0 && timeUs >= busyUntilUs);
+    }
     bool hasError() const FL_NO_EXCEPT override { return error; }
     u32 nowMicros() const FL_NO_EXCEPT override {
         timeUs += autoAdvanceUs;
@@ -71,6 +75,7 @@ class RpPioTxPeripheralMock final : public IRpPioTxPeripheral {
         firstWord = 0;
         timeUs = 0;
         autoAdvanceUs = 0;
+        busyUntilUs = 0;
         capturedWords.clear();
     }
 
@@ -90,6 +95,8 @@ class RpPioTxPeripheralMock final : public IRpPioTxPeripheral {
     /// The clock; each nowMicros() call moves it on by autoAdvanceUs.
     mutable u32 timeUs = 0;
     u32 autoAdvanceUs = 0;
+    /// When set, the DMA finishes (and the state machine drains) at this time.
+    u32 busyUntilUs = 0;
     fl::vector<u32> capturedWords;
 };
 

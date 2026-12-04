@@ -57,12 +57,19 @@ class ChannelEngineRpPio final : public IChannelDriver {
     /// held drops the held one (newest wins). A frame that can't be held whole
     /// (SPI, or more batches than TX peripherals) starts at once, as without
     /// hold mode.
+    ///
+    /// startHeld() makes the engine busy without the channel manager knowing
+    /// (it saw READY while the frame was held, and its onBeginFrame() won't
+    /// wait), so show() itself waits for a frame startHeld() started, even if
+    /// hold mode was switched off meanwhile. Failures of a held frame (a
+    /// batch that didn't start, or a frame that didn't finish) are reported
+    /// by the next poll() as ERROR.
     void setHoldStart(bool hold) FL_NO_EXCEPT { mHoldStart = hold; }
     bool holdStart() const FL_NO_EXCEPT { return mHoldStart; }
     /// Whether a frame is held, waiting for startHeld().
     bool hasHeld() const FL_NO_EXCEPT { return mHeldFrame; }
     /// Starts the held frame's DMA. Returns false if none was held, or if a
-    /// start failed (that batch is dropped).
+    /// start failed (that batch is dropped, and the next poll() reports it).
     bool startHeld() FL_NO_EXCEPT;
     const fl::string& lastError() const FL_NO_EXCEPT { return mLastError; }
     bool lastStartAttempted() const FL_NO_EXCEPT { return mLastStartAttempted; }
@@ -91,7 +98,8 @@ class ChannelEngineRpPio final : public IChannelDriver {
         /// DMA transfers in `words` (packed transfers can be narrower than
         /// a word).
         size_t transfers = 0;
-        size_t job = 0;
+        /// How long the batch takes to go out, reset gap included.
+        u32 durationUs = 0;
         u32 latchStartUs = 0;
         /// The reset gap after this batch, kept with the slot because a held
         /// frame's channels are released before it is sent.
@@ -106,7 +114,9 @@ class ChannelEngineRpPio final : public IChannelDriver {
     bool dispatch() FL_NO_EXCEPT;
     bool startClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT;
     /// Configures `slot` for the job and packs its words, without starting.
-    bool prepareClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT;
+    /// `warnIfStuck`: warn when the frame can't be set up at all (not when
+    /// holdFrame() only tries, and falls back to starting it at once).
+    bool prepareClockless(TxSlot& slot, size_t job_index, bool warnIfStuck) FL_NO_EXCEPT;
     /// Starts a prepared slot's DMA.
     bool startPrepared(TxSlot& slot) FL_NO_EXCEPT;
     /// Prepares every job of the in-flight frame and holds it. Returns false
@@ -114,11 +124,11 @@ class ChannelEngineRpPio final : public IChannelDriver {
     bool holdFrame() FL_NO_EXCEPT;
     /// Releases a held frame's slots without sending it.
     void dropHeld() FL_NO_EXCEPT;
-    /// Polls until a frame started with startHeld() has gone out (or fails
-    /// it after kStartedFrameWaitLimitUs).
+    /// Polls until a frame started with startHeld() has gone out, failing it
+    /// if that takes much longer than the frame should (mStartedLimitUs).
     void finishStarted() FL_NO_EXCEPT;
-    /// Longer than any frame takes to go out (1000 LEDs on a lane: ~30 ms).
-    static constexpr u32 kStartedFrameWaitLimitUs = 100000;
+    /// Added to a started frame's own length before giving up on it.
+    static constexpr u32 kStartedFrameMarginUs = 10000;
     bool startSpi(size_t job_index) FL_NO_EXCEPT;
     TxSlot* idleTxSlot() FL_NO_EXCEPT;
     bool anyActive() const FL_NO_EXCEPT;
@@ -137,6 +147,13 @@ class ChannelEngineRpPio final : public IChannelDriver {
     bool mSpiActive;
     bool mHoldStart = false;
     bool mHeldFrame = false;
+    /// The active frame was started by startHeld() (show() must wait for it).
+    bool mStartedHeld = false;
+    /// How long that frame may take, from startHeld().
+    u32 mStartedLimitUs = 0;
+    /// A held frame's failure, for the next poll() to report: show() clears
+    /// mLastError for each new frame, so it is kept here meanwhile.
+    fl::string mDeferredError;
     bool mTxExhausted;
     bool mActive;
     bool mFailed;

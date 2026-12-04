@@ -5,6 +5,7 @@
 #include "fl/log/log.h"
 #include "fl/math/transposition.h"
 #include "fl/stl/align.h"
+#include "fl/stl/array.h"
 #include "fl/stl/cstring.h"
 #include "fl/stl/utility.h"
 
@@ -76,10 +77,10 @@ void ChannelEngineRpPio::enqueue(ChannelDataPtr channelData) FL_NO_EXCEPT {
 void ChannelEngineRpPio::show() FL_NO_EXCEPT {
     // A frame started with startHeld() may still be going out: the channel
     // manager saw this engine READY while that frame was held, so it didn't
-    // wait for it before encoding this one. Wait here as it would have;
-    // otherwise this frame stays queued, piles up with the next, and both go
-    // out together.
-    if (mHoldStart && mActive) {
+    // wait for it before encoding this one. Wait here as it would have (even
+    // if hold mode was switched off since); otherwise this frame stays
+    // queued, piles up with the next, and both go out together.
+    if (mStartedHeld && mActive) {
         finishStarted();
     }
     if (mActive || mPendingChannels.empty()) {
@@ -204,6 +205,11 @@ bool ChannelEngineRpPio::dispatch() FL_NO_EXCEPT {
 }
 
 IChannelDriver::DriverState ChannelEngineRpPio::poll() FL_NO_EXCEPT {
+    if (!mDeferredError.empty()) {
+        mLastError = mDeferredError;
+        mDeferredError.clear();
+        return DriverState(DriverState::ERROR, mLastError.c_str());
+    }
     if (mFailed) return fail(mError.c_str());
     if (!mActive) return DriverState::READY;
 
@@ -250,7 +256,9 @@ IChannelDriver::DriverState ChannelEngineRpPio::poll() FL_NO_EXCEPT {
     // job is with its DMA (or in its latch gap) the CPU has nothing left to
     // do, so report DRAINING and let FastLED.show() return during the
     // transfer. The transfer reads the engine's own words buffer, and the next
-    // frame's onBeginFrame() waits for READY, so frames cannot overlap.
+    // frame's onBeginFrame() waits for READY, so frames cannot overlap. (Not
+    // for a frame started by startHeld(): the manager saw READY while it was
+    // held, so show() waits for it instead, in finishStarted().)
     return mNextJob < mJobs.size() ? DriverState::BUSY : DriverState::DRAINING;
 }
 
@@ -278,10 +286,10 @@ bool ChannelEngineRpPio::startSpi(size_t job_index) FL_NO_EXCEPT {
 }
 
 bool ChannelEngineRpPio::startClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT {
-    return prepareClockless(slot, job_index) && startPrepared(slot);
+    return prepareClockless(slot, job_index, true) && startPrepared(slot);
 }
 
-bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_EXCEPT {
+bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index, bool warnIfStuck) FL_NO_EXCEPT {
     const Job& job = mJobs[job_index];
     const ChannelDataPtr& channel = mInFlightChannels[job.first];
     if (!canHandle(channel)) return false;
@@ -297,7 +305,7 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
         // pin/lane layout; resource exhaustion (every PIO block's state
         // machines, instruction memory, or the DMA channels taken, e.g. by a
         // USB stack) is the usual cause for an otherwise valid strip.
-        if (!anyActive()) {
+        if (warnIfStuck && !anyActive()) {
             FL_WARN_ONCE("RP PIO: cannot set up pin " << static_cast<u32>(config.tx_pin)
                     << " x" << static_cast<u32>(config.lane_count)
                     << " lanes: invalid pin/timing, or no free PIO state machine, "
@@ -334,7 +342,7 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
             // One byte from each lane; lanes beyond `lanes` stay 0. Aligned
             // because transpose8x1 loads it as two 32-bit words, which fault
             // when unaligned on Cortex-M0+.
-            FL_ALIGNAS(4) u8 column[8] = {};
+            FL_ALIGNAS(4) fl::array<u8, 8> column = {};
             for (u8 lane = 0; lane < lanes; ++lane) {
                 column[lane] = lane_data[lane][byte_index];
             }
@@ -342,13 +350,13 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
             // 7..4 as its second, each with the higher plane in the higher
             // byte and lane 0 in each plane's bit 0: already the transfer
             // words, no byte reordering needed.
-            FL_ALIGNAS(4) u8 planes[8];
-            fl::transpose8x1(column, planes);
+            FL_ALIGNAS(4) fl::array<u8, 8> planes = {};
+            fl::transpose8x1(column.data(), planes.data());
             // Aligned 4-byte copies: plain word loads, no type punning.
             u32 low = 0;   // planes 3..0
             u32 high = 0;  // planes 7..4
-            fl::memcpy(&low, planes, sizeof(low));
-            fl::memcpy(&high, planes + sizeof(low), sizeof(high));
+            fl::memcpy(&low, planes.data(), sizeof(low));
+            fl::memcpy(&high, planes.data() + sizeof(low), sizeof(high));
             if (lanes == 8) {
                 words[byte_offset / 4u] = high;
                 words[byte_offset / 4u + 1u] = low;
@@ -389,8 +397,14 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index) FL_NO_
         transfers = words.size();
     }
     slot.transfers = transfers;
-    slot.job = job_index;
-    slot.latchDurationUs = channel->getTiming().reset_us;
+    const ChipsetTimingConfig& timing = channel->getTiming();
+    slot.latchDurationUs = timing.reset_us;
+    // Every lane sends input.size() bytes, each 8 bits plus any XTRA0 zeros.
+    constexpr u64 kBitsPerByte = 8;
+    constexpr u64 kNsPerUs = 1000;
+    const u64 bit_ns = u64(timing.t1_ns) + timing.t2_ns + timing.t3_ns;
+    const u64 bits = u64(input.size()) * (kBitsPerByte + extra_zero_bits);
+    slot.durationUs = static_cast<u32>(bits * bit_ns / kNsPerUs) + timing.reset_us;
     return true;
 }
 
@@ -415,7 +429,7 @@ bool ChannelEngineRpPio::holdFrame() FL_NO_EXCEPT {
     // Every batch needs a TX peripheral of its own, all held at once.
     for (size_t job_index = 0; job_index < mJobs.size(); ++job_index) {
         TxSlot* slot = idleTxSlot();
-        if (slot == nullptr || !prepareClockless(*slot, job_index)) {
+        if (slot == nullptr || !prepareClockless(*slot, job_index, false)) {
             dropHeld();
             return false;
         }
@@ -448,25 +462,38 @@ void ChannelEngineRpPio::finishStarted() FL_NO_EXCEPT {
     const IRpPioTxPeripheral& clock = *mTxSlots.front().peripheral;
     const u32 startUs = clock.nowMicros();
     while (mActive) {
-        if (poll() == DriverState::ERROR) return;
-        if (static_cast<u32>(clock.nowMicros() - startUs) > kStartedFrameWaitLimitUs) {
+        if (poll() == DriverState::ERROR) {
+            mDeferredError = mLastError;
+            break;
+        }
+        if (static_cast<u32>(clock.nowMicros() - startUs) > mStartedLimitUs) {
             fail("RP PIO: a started frame didn't finish sending");
-            return;
+            mDeferredError = mLastError;
+            break;
         }
     }
+    mStartedHeld = false;
 }
 
 bool ChannelEngineRpPio::startHeld() FL_NO_EXCEPT {
     if (!mHeldFrame) return false;
     mHeldFrame = false;
     bool started = true;
+    u32 longestUs = 0;
     for (TxSlot& slot : mTxSlots) {
         if (!slot.held) continue;
         slot.held = false;
+        longestUs = fl::max(longestUs, slot.durationUs);
         started = startPrepared(slot) && started;
+    }
+    mLastStartSucceeded = started;
+    if (!started) {
+        mDeferredError = "RP PIO: a held frame's batch didn't start";
     }
     // poll() then follows it like any frame; it has no jobs left to dispatch.
     mActive = anyActive();
+    mStartedHeld = mActive;
+    mStartedLimitUs = longestUs + kStartedFrameMarginUs;
     return started;
 }
 
@@ -487,6 +514,7 @@ void ChannelEngineRpPio::releaseInFlight() FL_NO_EXCEPT {
         slot.held = false;
     }
     mHeldFrame = false;
+    mStartedHeld = false;
 }
 
 IChannelDriver::DriverState ChannelEngineRpPio::fail(const char* message) FL_NO_EXCEPT {
