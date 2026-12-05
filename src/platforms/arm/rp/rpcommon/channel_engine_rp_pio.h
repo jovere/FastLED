@@ -127,8 +127,12 @@ class ChannelEngineRpPio final : public IChannelDriver {
     /// Polls until a frame started with startHeld() has gone out, failing it
     /// if that takes much longer than the frame should (mStartedLimitUs).
     void finishStarted() FL_NO_EXCEPT;
-    /// Added to a started frame's own length before giving up on it.
+    /// Added to a started frame's own length before giving up on it: a
+    /// fixed margin, plus 1/kStartedFrameMarginDivisor of the length (the PIO
+    /// rounds each bit's phases to whole cycles, so a long frame can run a
+    /// few percent over its nominal length).
     static constexpr u32 kStartedFrameMarginUs = 10000;
+    static constexpr u32 kStartedFrameMarginDivisor = 8;
     bool startSpi(size_t job_index) FL_NO_EXCEPT;
     TxSlot* idleTxSlot() FL_NO_EXCEPT;
     bool anyActive() const FL_NO_EXCEPT;
@@ -149,7 +153,8 @@ class ChannelEngineRpPio final : public IChannelDriver {
     bool mHeldFrame = false;
     /// The active frame was started by startHeld() (show() must wait for it).
     bool mStartedHeld = false;
-    /// How long that frame may take, from startHeld().
+    /// How long show() waits for that frame, counted from when it starts
+    /// waiting (the frame may already have been going out for a while).
     u32 mStartedLimitUs = 0;
     /// A held frame's failure, for the next poll() to report: show() clears
     /// mLastError for each new frame, so it is kept here meanwhile.

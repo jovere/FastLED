@@ -401,8 +401,8 @@ bool ChannelEngineRpPio::prepareClockless(TxSlot& slot, size_t job_index, bool w
     // Every lane sends input.size() bytes, each 8 bits plus any XTRA0 zeros.
     constexpr u64 kBitsPerByte = 8;
     constexpr u64 kNsPerUs = 1000;
-    const u64 bit_ns = u64(timing.t1_ns) + timing.t2_ns + timing.t3_ns;
-    const u64 bits = u64(input.size()) * (kBitsPerByte + extra_zero_bits);
+    const u64 bit_ns = static_cast<u64>(timing.t1_ns) + timing.t2_ns + timing.t3_ns;
+    const u64 bits = static_cast<u64>(input.size()) * (kBitsPerByte + extra_zero_bits);
     slot.durationUs = static_cast<u32>(bits * bit_ns / kNsPerUs) + timing.reset_us;
     return true;
 }
@@ -460,16 +460,24 @@ void ChannelEngineRpPio::finishStarted() FL_NO_EXCEPT {
     if (mTxSlots.empty()) return;
     const IRpPioTxPeripheral& clock = *mTxSlots.front().peripheral;
     const u32 startUs = clock.nowMicros();
+    // An error poll() reports here (a held batch that didn't start) is kept
+    // for the next poll(), and the rest of the frame is still waited for:
+    // stopping early would leave this frame queued to pile up with the next.
+    // poll() reports a kept error only once, and a peripheral error ends the
+    // frame (mActive false), so this ends.
+    fl::string error;
     while (mActive) {
         if (poll() == DriverState::ERROR) {
-            mDeferredError = mLastError;
-            break;
+            error = mLastError;
         }
-        if (static_cast<u32>(clock.nowMicros() - startUs) > mStartedLimitUs) {
+        if (mActive && static_cast<u32>(clock.nowMicros() - startUs) > mStartedLimitUs) {
             fail("RP PIO: a started frame didn't finish sending");
-            mDeferredError = mLastError;
-            break;
+            FL_WARN("RP PIO: a started frame didn't finish sending; aborted");
+            error = mLastError;
         }
+    }
+    if (!error.empty()) {
+        mDeferredError = error;
     }
     mStartedHeld = false;
 }
@@ -488,11 +496,12 @@ bool ChannelEngineRpPio::startHeld() FL_NO_EXCEPT {
     mLastStartSucceeded = started;
     if (!started) {
         mDeferredError = "RP PIO: a held frame's batch didn't start";
+        FL_WARN("RP PIO: a held frame's batch didn't start; it was dropped");
     }
     // poll() then follows it like any frame; it has no jobs left to dispatch.
     mActive = anyActive();
     mStartedHeld = mActive;
-    mStartedLimitUs = longestUs + kStartedFrameMarginUs;
+    mStartedLimitUs = longestUs + longestUs / kStartedFrameMarginDivisor + kStartedFrameMarginUs;
     return started;
 }
 

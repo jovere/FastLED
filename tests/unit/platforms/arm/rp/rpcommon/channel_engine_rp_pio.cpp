@@ -586,6 +586,44 @@ FL_TEST_CASE("RP PIO TX hold mode: a long started frame isn't cut off") {
     FL_CHECK(engine.hasHeld());
 }
 
+FL_TEST_CASE("RP PIO TX hold mode: one batch failing to start doesn't stop show() waiting for the others") {
+    RpPioTxPeripheralMock& primary = resetTxMock();
+    fl::vector<fl::shared_ptr<RpPioTxPeripheralMock>> extras;
+    ChannelEngineRpPio engine(
+        createTxMockPeripheral(), fl::shared_ptr<IRpPioSpiPeripheral>(), "PIO0",
+        [&extras]() -> fl::shared_ptr<IRpPioTxPeripheral> {
+            auto mock = fl::make_shared<RpPioTxPeripheralMock>();
+            extras.push_back(mock);
+            return mock;
+        });
+    engine.setHoldStart(true);
+    fl::vector_psram<u8> bytes;
+    bytes.push_back(0x42);
+    engine.enqueue(makeChannel(5, bytes));
+    engine.enqueue(makeChannel(9, bytes));  // another batch
+    engine.show();
+    FL_REQUIRE_EQ(extras.size(), static_cast<size_t>(1));
+    extras[0]->startOk = false;
+    FL_CHECK_FALSE(engine.startHeld());  // pin 9's batch didn't start
+    FL_REQUIRE(engine.isActive());       // pin 5's is going out
+    // Pin 5's batch finishes at 5 ms; show() must wait for it.
+    primary.busyUntilUs = 5000;
+    primary.autoAdvanceUs = 100;
+    auto next5 = makeChannel(5, bytes);
+    auto next9 = makeChannel(9, bytes);
+    engine.enqueue(next5);
+    engine.enqueue(next9);
+    engine.show();
+    FL_CHECK_FALSE(engine.isActive());
+    FL_CHECK(engine.hasHeld());  // the new frame is held, not left queued
+    FL_CHECK_FALSE(next5->isInUse());
+    FL_CHECK_FALSE(next9->isInUse());
+    FL_CHECK_EQ(primary.abortCalls, 0);
+    // The failed start is still reported.
+    FL_CHECK_EQ(engine.poll(), IChannelDriver::DriverState::ERROR);
+    FL_CHECK_EQ(engine.lastError(), fl::string("RP PIO: a held frame's batch didn't start"));
+}
+
 FL_TEST_CASE("RP PIO TX hold mode off: show() starts at once, startHeld() does nothing") {
     RpPioTxPeripheralMock& peripheral = resetTxMock();
     ChannelEngineRpPio engine(createTxMockPeripheral());
